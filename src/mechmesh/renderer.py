@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import io
 import math
 from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
+from .exporter import _write_files
 from .generator import MeshData, generate_vehicle
 from .presets import PRESET_LIST, get_preset
 
@@ -138,6 +140,22 @@ def _draw_hangar_grid(
             draw.line([(float(sx[0]), float(sy[0])), (float(sx[1]), float(sy[1]))], fill=col, width=1)
 
 
+def _preview_path(path: str | Path, suffix: str, overwrite: bool) -> Path:
+    out = Path(path)
+    if out.suffix.lower() != suffix or out.is_symlink() or (out.exists() and not out.is_file()):
+        raise ValueError(f"choose a regular {suffix} output file")
+    if not overwrite and out.exists():
+        raise FileExistsError(f"{out} already exists, use --force to replace it")
+    return out
+
+
+def _save_preview(img: Image.Image, out: Path, overwrite: bool, **options) -> Path:
+    buf = io.BytesIO()
+    img.save(buf, format=out.suffix[1:].upper(), **options)
+    _write_files({out: buf.getvalue()}, overwrite)
+    return out
+
+
 def render_vehicle(
     mesh: MeshData,
     *,
@@ -149,9 +167,14 @@ def render_vehicle(
     compact_hud: bool = False,
 ) -> Image.Image:
     """Render a MeshData in a dark aerospace hangar with 3-point lighting & emissive glow."""
+    if (type(width) is not int or type(height) is not int or min(width, height) < 32
+            or width * height > 7680 * 4320):
+        raise ValueError("preview needs sides of at least 32 pixels and at most 8K total pixels")
     preset_info = get_preset(mesh.preset)
     az = preset_info.default_azimuth if azimuth is None else float(azimuth)
     el = preset_info.default_pitch if pitch is None else float(pitch)
+    if not math.isfinite(az) or not math.isfinite(el):
+        raise ValueError("camera angles must be finite")
     accent_rgb = _hex_to_rgb(preset_info.accent_hex)
 
     img = _make_hangar_bg(width, height, accent_rgb)
@@ -329,8 +352,9 @@ def _draw_hud(
     draw.text((pad + 10, bar_y0 + 7), stats, fill=(195, 214, 232), font=font_stat)
 
 
-def render_proof_sheet(output_path: str | Path, *, seed: int = 42) -> Path:
+def render_proof_sheet(output_path: str | Path, *, seed: int = 42, overwrite: bool = True) -> Path:
     """Render a 3x2 comparison proof sheet of all 6 aerospace vehicle presets."""
+    out = _preview_path(output_path, ".png", overwrite)
     panel_w, panel_h = 620, 410
     gap = 12
     header_h = 64
@@ -369,10 +393,7 @@ def render_proof_sheet(output_path: str | Path, *, seed: int = 42) -> Path:
         sheet.paste(panel, (px, py))
         draw.rectangle([px, py, px + panel_w - 1, py + panel_h - 1], outline=(32, 54, 80), width=1)
 
-    out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    sheet.save(out, format="PNG", optimize=True)
-    return out
+    return _save_preview(sheet, out, overwrite, optimize=True)
 
 
 def render_demo_gif(
@@ -382,8 +403,12 @@ def render_demo_gif(
     height: int = 270,
     fps: int = 10,
     seed: int = 42,
+    overwrite: bool = True,
 ) -> Path:
     """Render a smooth 3D hangar turntable GIF cycling across featured spacecraft."""
+    out = _preview_path(output_path, ".gif", overwrite)
+    if type(fps) is not int or not 1 <= fps <= 100:
+        raise ValueError("GIF fps must be an integer between 1 and 100")
     featured = ("starship-heavy", "fusion-cruiser", "mars-rover")
     frames_per_ship = 18
     frames: list[Image.Image] = []
@@ -404,15 +429,8 @@ def render_demo_gif(
             )
             frames.append(frame.convert("P", palette=Image.Palette.ADAPTIVE, colors=192))
 
-    out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    duration_ms = max(40, int(round(1000.0 / fps)))
-    frames[0].save(
-        out,
-        save_all=True,
-        append_images=frames[1:],
-        duration=duration_ms,
-        loop=0,
-        optimize=True,
-    )
-    return out
+    # GIF delays are centiseconds. Round cumulative time to prevent drift.
+    ticks = [(100 * i + fps // 2) // fps for i in range(len(frames) + 1)]
+    delays = [10 * (b - a) for a, b in zip(ticks[:-1], ticks[1:], strict=True)]
+    return _save_preview(frames[0], out, overwrite, save_all=True, append_images=frames[1:],
+                         duration=delays, loop=0, optimize=True)

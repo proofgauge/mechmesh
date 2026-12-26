@@ -45,8 +45,8 @@ mechmesh export --preset mars-rover --seed 7 --span 1.15 --format obj -o rover.o
 mechmesh render --preset fusion-cruiser --azimuth 42 --pitch 20 -o cruiser.png
 
 # Generate the 3x2 proof sheet or turntable demo GIF
-mechmesh sheet -o docs/proof-sheet.png
-mechmesh demo -o docs/demo.gif
+mechmesh sheet -o proof-sheet.png
+mechmesh demo -o demo.gif
 
 # Launch the interactive dark-mode local studio
 mechmesh studio --port 8765
@@ -69,8 +69,8 @@ siblings together. Studio downloads a ZIP containing the same pair.
 The original `/api/export.obj` and companion `/api/export.mtl` accept the
 same query as `/api/export.zip`.
 
-- Mesh exports from the CLI preserve existing files by default. Pass
-  `--force` to replace the selected model and its companion, if any.
+- Mesh, preview, sheet and demo exports from the CLI preserve existing files by default. Pass
+  `--force` to replace the selected output and its companion, if any.
   Python callers can pass `overwrite=False` to `export_obj` or `export_glb`.
   The default Python behavior still allows replacement.
 - Use simple filenames without spaces or `#` for OBJ and MTL interoperability.
@@ -79,7 +79,7 @@ same query as `/api/export.zip`.
   be replaced atomically as a pair across a power loss. No-clobber creation
   requires a filesystem that supports hard links.
 - Coordinates are in meters with Y up. Select those settings when importing
-  unitless OBJ. GLB uses a shared PBR material and baked vertex colors.
+  unitless OBJ. The default GLB uses a shared PBR material and baked vertex colors.
   OBJ has named materials, and support for vertex colors varies by reader.
   Outward ring normals and closed sphere poles improve shading. These
   assembled visual models can contain intersecting parts and open surfaces.
@@ -88,6 +88,30 @@ Run `python -m pip install -e '.[dev]'` followed by
 `python -m pytest -W error tests/test_interop.py` to check orientation,
 float32 round trips, rollback and Studio downloads. Node.js enables the
 optional syntax check for Studio's embedded script.
+
+## Editable GLB materials
+
+To adjust a surface independently in a 3D editor, check **Editable GLB
+materials and emission** in Studio or run the following commands.
+
+```sh
+mechmesh export --preset mars-rover --seed 42 --split-materials -o rover-materials.glb
+python -m pytest -W error tests/test_materials.py
+```
+
+The example imports as 10 named material slots and 2,536 triangles in Blender
+4.3.2. The default GLB keeps its original single material. The split option
+compacts each primitive and uses 16-bit indices where possible. Colors are
+linear vertex attributes. Each glowing material uses the mean linear emitted
+color of its vertices for the glTF `emissiveFactor`. Spatially varying
+emission is approximated and bloom depends on the viewer.
+
+Use `split_materials=True` in `export_glb` or `mesh_to_glb_bytes`, or add
+`materials=split` to Studio's GLB query. OBJ already has named groups.
+Studio queues only the latest pending camera view and reuses statistics
+as the camera turns. Demo GIFs round cumulative playback time to the
+nearest centisecond. For instance 54 frames at 24 fps now span 2.25 s.
+Some viewers clamp short delays.
 
 ## Importing into 3D Engines & DCC Tools
 

@@ -87,29 +87,83 @@ def _write_files(files: dict[Path, bytes], overwrite: bool) -> None:
             raise
 
 
-def mesh_to_glb_bytes(mesh: MeshData) -> bytes:
-    """Serialize MeshData into a spec-compliant glTF 2.0 binary (.glb) payload."""
+def mesh_to_glb_bytes(mesh: MeshData, *, split_materials: bool = False) -> bytes:
+    """Serialize a GLB with a shared material or editable material primitives."""
     _validate(mesh)
-    pos = np.ascontiguousarray(mesh.vertices, dtype="<f4")
-    norm = np.ascontiguousarray(mesh.normals, dtype="<f4")
-    # Boost emissive vertex colors slightly so they pop in standard PBR viewers
-    col_srgb = np.clip(mesh.colors + mesh.emissive[:, None] * 0.22, 0.0, 1.0)
-    col_lin = np.ascontiguousarray(_srgb_to_linear(col_srgb), dtype="<f4")
-    idx = np.ascontiguousarray(mesh.faces.ravel(), dtype="<u4")
+    primitives = []
+    materials = []
+    views = []
+    accessors = []
+    binary = bytearray()
 
-    pos_bytes = _pad4(pos.tobytes(), b"\x00")
-    norm_bytes = _pad4(norm.tobytes(), b"\x00")
-    col_bytes = _pad4(col_lin.tobytes(), b"\x00")
-    idx_bytes = _pad4(idx.tobytes(), b"\x00")
+    def attribute(values: np.ndarray, *, bounds: bool = False) -> int:
+        """Append an aligned vector stream or scalar triangle indices."""
+        indices = values.ndim == 1
+        data = np.ascontiguousarray(values)
+        view = {
+            "buffer": 0,
+            "byteOffset": len(binary),
+            "byteLength": data.nbytes,
+            "target": 34963 if indices else 34962,
+        }
+        accessor = {
+            "bufferView": len(views),
+            "componentType": (5123 if data.itemsize == 2 else 5125) if indices else 5126,
+            "count": len(data),
+            "type": "SCALAR" if indices else "VEC3",
+        }
+        if bounds:
+            accessor["min"] = data.min(axis=0).tolist()
+            accessor["max"] = data.max(axis=0).tolist()
+        binary.extend(_pad4(data.tobytes(), b"\x00"))
+        views.append(view)
+        accessors.append(accessor)
+        return len(accessors) - 1
 
-    off_pos = 0
-    off_norm = off_pos + len(pos_bytes)
-    off_col = off_norm + len(norm_bytes)
-    off_idx = off_col + len(col_bytes)
-    bin_blob = pos_bytes + norm_bytes + col_bytes + idx_bytes
-
-    pos_min = [float(x) for x in pos.min(axis=0)]
-    pos_max = [float(x) for x in pos.max(axis=0)]
+    groups = np.unique(mesh.material_ids) if split_materials else [None]
+    for mid in groups:
+        if mid is None:
+            # Preserve the original single-primitive stream and baked highlights.
+            vertices = slice(None)
+            indices = mesh.faces.ravel().astype("<u4", copy=False)
+            colors = np.clip(mesh.colors + mesh.emissive[:, None] * 0.22, 0.0, 1.0)
+            name = "mechmesh_aerospace_pbr"
+        else:
+            # Compact each primitive, retaining the original winding, hard
+            # edges and colors, even for faces sharing a vertex across groups.
+            faces = mesh.faces[mesh.material_ids == mid].ravel()
+            vertices, inverse = np.unique(faces, return_inverse=True)
+            # glTF reserves the maximum index for primitive restart.
+            indices = inverse.astype("<u2" if len(vertices) <= 65535 else "<u4")
+            colors = mesh.colors[vertices]
+            name = MATERIALS[int(mid)][0]
+        linear = _srgb_to_linear(colors).astype("<f4", copy=False)
+        material = {
+            "name": name,
+            "doubleSided": True,
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+                "metallicFactor": 0.42,
+                "roughnessFactor": 0.40,
+            },
+        }
+        if mid is not None:
+            # glTF has one emissive factor per material. Preserve the vertex
+            # color attribute separately from the mean emitted linear color.
+            emission = np.mean(linear * mesh.emissive[vertices, None], axis=0, dtype=np.float64)
+            if emission.any():
+                material["emissiveFactor"] = emission.tolist()
+        primitives.append({
+            "attributes": {
+                "POSITION": attribute(mesh.vertices[vertices].astype("<f4", copy=False), bounds=True),
+                "NORMAL": attribute(mesh.normals[vertices].astype("<f4", copy=False)),
+                "COLOR_0": attribute(linear),
+            },
+            "indices": attribute(indices),
+            "material": len(materials),
+            "mode": 4,
+        })
+        materials.append(material)
 
     gltf = {
         "asset": {
@@ -120,86 +174,27 @@ def mesh_to_glb_bytes(mesh: MeshData) -> bytes:
         "scene": 0,
         "scenes": [{"name": mesh.preset, "nodes": [0]}],
         "nodes": [{"name": f"{mesh.preset}_seed_{mesh.seed}", "mesh": 0}],
-        "materials": [
-            {
-                "name": "mechmesh_aerospace_pbr",
-                "doubleSided": True,
-                "pbrMetallicRoughness": {
-                    "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
-                    "metallicFactor": 0.42,
-                    "roughnessFactor": 0.40,
-                },
-            }
-        ],
-        "meshes": [
-            {
-                "name": mesh.preset,
-                "primitives": [
-                    {
-                        "attributes": {
-                            "POSITION": 0,
-                            "NORMAL": 1,
-                            "COLOR_0": 2,
-                        },
-                        "indices": 3,
-                        "material": 0,
-                        "mode": 4,
-                    }
-                ],
-            }
-        ],
-        "buffers": [{"byteLength": len(bin_blob)}],
-        "bufferViews": [
-            {"buffer": 0, "byteOffset": off_pos, "byteLength": len(pos.tobytes()), "target": 34962},
-            {"buffer": 0, "byteOffset": off_norm, "byteLength": len(norm.tobytes()), "target": 34962},
-            {"buffer": 0, "byteOffset": off_col, "byteLength": len(col_lin.tobytes()), "target": 34962},
-            {"buffer": 0, "byteOffset": off_idx, "byteLength": len(idx.tobytes()), "target": 34963},
-        ],
-        "accessors": [
-            {
-                "bufferView": 0,
-                "componentType": 5126,
-                "count": int(pos.shape[0]),
-                "type": "VEC3",
-                "min": pos_min,
-                "max": pos_max,
-            },
-            {
-                "bufferView": 1,
-                "componentType": 5126,
-                "count": int(norm.shape[0]),
-                "type": "VEC3",
-            },
-            {
-                "bufferView": 2,
-                "componentType": 5126,
-                "count": int(col_lin.shape[0]),
-                "type": "VEC3",
-            },
-            {
-                "bufferView": 3,
-                "componentType": 5125,
-                "count": int(idx.shape[0]),
-                "type": "SCALAR",
-            },
-        ],
+        "materials": materials,
+        "meshes": [{"name": mesh.preset, "primitives": primitives}],
+        "buffers": [{"byteLength": len(binary)}],
+        "bufferViews": views,
+        "accessors": accessors,
     }
-
     json_bytes = _pad4(json.dumps(gltf, allow_nan=False, separators=(",", ":")).encode("utf-8"), b" ")
-    total_length = 12 + 8 + len(json_bytes) + 8 + len(bin_blob)
-
+    total_length = 12 + 8 + len(json_bytes) + 8 + len(binary)
     header = struct.pack("<4sII", b"glTF", 2, total_length)
     chunk_json = struct.pack("<II", len(json_bytes), 0x4E4F534A) + json_bytes
-    chunk_bin = struct.pack("<II", len(bin_blob), 0x004E4942) + bin_blob
+    chunk_bin = struct.pack("<II", len(binary), 0x004E4942) + binary
     return header + chunk_json + chunk_bin
 
 
-def export_glb(mesh: MeshData, path: str | Path, *, overwrite: bool = True) -> Path:
+def export_glb(mesh: MeshData, path: str | Path, *, overwrite: bool = True,
+               split_materials: bool = False) -> Path:
     """Write MeshData to a binary glTF 2.0 (.glb) file."""
     out = Path(path)
     if out.suffix.lower() != ".glb":
         raise ValueError("binary glTF output must end in .glb")
-    _write_files({out: mesh_to_glb_bytes(mesh)}, overwrite)
+    _write_files({out: mesh_to_glb_bytes(mesh, split_materials=split_materials)}, overwrite)
     return out
 
 

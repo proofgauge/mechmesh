@@ -9,7 +9,13 @@ from pathlib import Path
 from .exporter import export_glb, export_obj
 from .generator import generate_vehicle
 from .presets import list_presets
-from .renderer import render_demo_gif, render_proof_sheet, render_vehicle
+from .renderer import (
+    _preview_path,
+    _save_preview,
+    render_demo_gif,
+    render_proof_sheet,
+    render_vehicle,
+)
 from .studio import run_studio
 
 
@@ -33,6 +39,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp = sub.add_parser("export", help="Generate and export a 3D mesh (.glb or .obj/.mtl)")
     _add_gen_args(p_exp)
     p_exp.add_argument("--format", choices=("glb", "obj"), help="Defaults to .glb or .obj suffix")
+    p_exp.add_argument("--split-materials", action="store_true", help="Preserve editable material slots and emission in GLB")
     p_exp.add_argument("--force", action="store_true", help="Replace existing mesh files")
     p_exp.add_argument("-o", "--output", required=True, help="Output file path")
 
@@ -52,6 +59,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_demo = sub.add_parser("demo", help="Render turntable demo GIF")
     p_demo.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed")
     p_demo.add_argument("-o", "--output", default="docs/demo.gif", help="Output GIF path")
+
+    for output_parser in (p_ren, p_sheet, p_demo):
+        output_parser.add_argument("--force", action="store_true", help="Replace an existing preview")
 
     p_studio = sub.add_parser("studio", help="Launch dark-mode local web studio")
     p_studio.add_argument("--host", default="127.0.0.1", help="Bind host")
@@ -79,13 +89,15 @@ def _run(args: argparse.Namespace) -> int:
 
     if args.command == "export":
         kind = Path(args.output).suffix.lstrip(".").lower()
+        if args.split_materials and kind != "glb":
+            raise ValueError("--split-materials is for GLB. OBJ already includes materials.")
         if kind not in ("glb", "obj") or (args.format and args.format != kind):
             raise ValueError("use .glb or .obj matching the requested format")
         mesh = generate_vehicle(
             args.preset, seed=args.seed, scale=args.scale, span=args.span, detail=args.detail
         )
         if kind == "glb":
-            out = export_glb(mesh, args.output, overwrite=args.force)
+            out = export_glb(mesh, args.output, overwrite=args.force, split_materials=args.split_materials)
             print(f"Exported GLB: {out} ({mesh.vertex_count:,} verts, {mesh.face_count:,} tris, {out.stat().st_size:,} bytes)")
         else:
             obj_p, mtl_p = export_obj(mesh, args.output, overwrite=args.force)
@@ -93,6 +105,7 @@ def _run(args: argparse.Namespace) -> int:
         return 0
 
     if args.command == "render":
+        out = _preview_path(args.output, ".png", args.force)
         mesh = generate_vehicle(
             args.preset, seed=args.seed, scale=args.scale, span=args.span, detail=args.detail
         )
@@ -104,19 +117,17 @@ def _run(args: argparse.Namespace) -> int:
             pitch=args.pitch,
             show_hud=not args.no_hud,
         )
-        out = Path(args.output)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        img.save(out, format="PNG")
+        _save_preview(img, out, args.force)
         print(f"Rendered PNG: {out} ({args.width}x{args.height})")
         return 0
 
     if args.command == "sheet":
-        out = render_proof_sheet(args.output, seed=args.seed)
+        out = render_proof_sheet(args.output, seed=args.seed, overwrite=args.force)
         print(f"Rendered proof sheet: {out}")
         return 0
 
     if args.command == "demo":
-        out = render_demo_gif(args.output, seed=args.seed)
+        out = render_demo_gif(args.output, seed=args.seed, overwrite=args.force)
         print(f"Rendered demo GIF: {out} ({out.stat().st_size:,} bytes)")
         return 0
 
