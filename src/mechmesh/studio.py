@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import io
 import json
+import math
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from .exporter import mesh_to_glb_bytes, mesh_to_obj_mtl
+from .exporter import mesh_to_glb_bytes, mesh_to_obj_mtl, mesh_to_obj_zip
 from .generator import generate_vehicle
 from .presets import PRESET_LIST, get_preset
 from .renderer import render_vehicle
@@ -18,7 +19,7 @@ def _studio_html() -> str:
     options = "\n".join(
         f'<option value="{p.key}">{p.title} — {p.vehicle_class}</option>' for p in PRESET_LIST
     )
-    return f"""<!doctype html>
+    return rf"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
@@ -88,7 +89,7 @@ def _studio_html() -> str:
     <button id="spinBtn" type="button">Auto-Spin: OFF</button>
     <button id="randBtn" type="button">Random Seed</button>
     <a id="dlGlb" class="dl primary" href="#">Download .GLB (glTF 2.0)</a>
-    <a id="dlObj" class="dl" href="#">Download .OBJ</a>
+    <a id="dlObj" class="dl" href="#">OBJ + MTL (.zip)</a>
     <a id="dlPng" class="dl" href="#">Download .PNG</a>
   </div>
   <div class="stats" id="stats">Loading telemetry...</div>
@@ -119,9 +120,10 @@ function refresh() {{
   const q = queryStr();
   document.getElementById("preview").src = "/api/render.png?" + q;
   document.getElementById("dlGlb").href = "/api/export.glb?" + q;
-  document.getElementById("dlObj").href = "/api/export.obj?" + q;
+  document.getElementById("dlObj").href = "/api/export.zip?" + q;
   document.getElementById("dlPng").href = "/api/render.png?" + q;
   fetch("/api/stats?" + q).then(r => r.json()).then(d => {{
+    if (q !== queryStr()) return;
     const dimStr = d.dimensions_m.map(x => x.toFixed(1)).join(" x ");
     document.getElementById("stats").textContent =
       "CLASS: " + d.vehicle_class + "\n" +
@@ -155,7 +157,7 @@ refresh();
 def _parse_params(query: dict[str, list[str]]) -> dict[str, object]:
     preset = query.get("preset", ["starship-heavy"])[0]
     p_info = get_preset(preset)
-    return {
+    params = {
         "preset": preset,
         "seed": int(query.get("seed", ["42"])[0]),
         "scale": float(query.get("scale", ["1.0"])[0]),
@@ -164,6 +166,9 @@ def _parse_params(query: dict[str, list[str]]) -> dict[str, object]:
         "azimuth": float(query.get("azimuth", [str(p_info.default_azimuth)])[0]),
         "pitch": float(query.get("pitch", [str(p_info.default_pitch)])[0]),
     }
+    if any(isinstance(v, float) and not math.isfinite(v) for v in params.values()):
+        raise ValueError("settings must be finite")
+    return params
 
 
 class StudioHandler(BaseHTTPRequestHandler):
@@ -234,9 +239,16 @@ class StudioHandler(BaseHTTPRequestHandler):
             self._send(HTTPStatus.OK, "model/gltf-binary", data, filename=f"{mesh.preset}-{mesh.seed}.glb")
             return
 
-        if parsed.path == "/api/export.obj":
-            obj_txt, _ = mesh_to_obj_mtl(mesh, mtl_filename=f"{mesh.preset}-{mesh.seed}.mtl")
-            self._send(HTTPStatus.OK, "text/plain; charset=utf-8", obj_txt.encode("utf-8"), filename=f"{mesh.preset}-{mesh.seed}.obj")
+        stem = f"{mesh.preset}-{mesh.seed}"
+        if parsed.path == "/api/export.zip":
+            self._send(HTTPStatus.OK, "application/zip", mesh_to_obj_zip(mesh), filename=f"{stem}.zip")
+            return
+
+        if parsed.path in ("/api/export.obj", "/api/export.mtl"):
+            model, library = mesh_to_obj_mtl(mesh, mtl_filename=f"{stem}.mtl")
+            ext = parsed.path.rsplit(".", 1)[1]
+            payload = model if ext == "obj" else library
+            self._send(HTTPStatus.OK, "text/plain; charset=utf-8", payload.encode(), filename=f"{stem}.{ext}")
             return
 
         self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"not found"}')

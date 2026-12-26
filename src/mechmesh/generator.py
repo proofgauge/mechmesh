@@ -373,7 +373,7 @@ class MeshBuilder:
             mat_id,
             smooth=smooth,
             emissive=em,
-            orient_center=ref_center if full else None,
+            orient_center=ref_center,
         )
 
         if full and cap_bottom and profile_ry[0][0] > 1e-5:
@@ -419,8 +419,10 @@ class MeshBuilder:
                 b = ni * minor_segs + j
                 c = ni * minor_segs + nj
                 d = i * minor_segs + nj
-                faces.append([a, b, c])
-                faces.append([a, c, d])
+                # The outward orientation follows the minor tangent crossed
+                # with the major tangent, including on the inside of the ring.
+                faces.append([a, c, b])
+                faces.append([a, d, c])
         rm = _rot_matrix(*rot)
         c_arr = np.asarray(center, dtype=np.float64)
         verts_w = verts @ rm.T + c_arr
@@ -446,20 +448,26 @@ class MeshBuilder:
         lon_segs = max(8, int(lon_segs))
         t_min = 0.0 if hemisphere else -0.5 * math.pi
         lats = np.linspace(t_min, 0.5 * math.pi, lat_segs + 1)
-        profile = [(max(1e-4, radius * math.cos(a)), radius * math.sin(a)) for a in lats]
-        # Build with optional ellipsoid scale
+        # A shared pole and a fan of triangles close each end. The
+        # hemisphere keeps its intentional equatorial opening.
         angles = np.linspace(0.0, 2.0 * math.pi, lon_segs, endpoint=False)
         ca, sa = np.cos(angles), np.sin(angles)
+        bands = lats[:-1] if hemisphere else lats[1:-1]
         rings = [
-            np.stack([r * ca * scale_xyz[0], np.full(lon_segs, y * scale_xyz[1]), r * sa * scale_xyz[2]], axis=1)
-            for r, y in profile
+            np.stack([math.cos(a) * ca, np.full(lon_segs, math.sin(a)), math.cos(a) * sa], axis=1)
+            for a in bands
         ]
-        verts = np.vstack(rings)
+        top = len(rings) * lon_segs
+        poles = [[0, 1, 0]] if hemisphere else [[0, 1, 0], [0, -1, 0]]
+        verts = np.vstack([*rings, poles]) * radius * np.asarray(scale_xyz)
         faces = []
-        for k in range(len(profile) - 1):
-            b0, b1 = k * lon_segs, (k + 1) * lon_segs
-            for i in range(lon_segs):
-                ni = (i + 1) % lon_segs
+        for i in range(lon_segs):
+            ni = (i + 1) % lon_segs
+            faces.append([top - lon_segs + i, top - lon_segs + ni, top])
+            if not hemisphere:
+                faces.append([i, top + 1, ni])
+            for k in range(len(rings) - 1):
+                b0, b1 = k * lon_segs, (k + 1) * lon_segs
                 faces.append([b0 + i, b0 + ni, b1 + ni])
                 faces.append([b0 + i, b1 + ni, b1 + i])
         c_arr = np.asarray(center, dtype=np.float64)
@@ -1137,6 +1145,8 @@ def generate_vehicle(
 ) -> MeshData:
     """Generate a deterministic hard-surface 3D aerospace vehicle mesh."""
     get_preset(preset)  # validates preset key
+    if not all(math.isfinite(x) for x in (scale, span, detail)):
+        raise ValueError("scale, span and detail must be finite")
     scale = float(np.clip(scale, 0.25, 4.0))
     span = float(np.clip(span, 0.5, 2.0))
     detail = float(np.clip(detail, 0.5, 1.5))
