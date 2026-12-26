@@ -126,3 +126,17 @@ Every `.glb` uses standard right-handed **Y-up** coordinates in meters, ground-a
 ## License
 
 MIT License — see [LICENSE](LICENSE). Free for personal and commercial projects.
+
+### Checking long preset names
+
+The Studio list keeps full preset names while fitting the current window. With
+Studio running on loopback and Playwright installed for testing, run the check
+from the repository root, substituting the address printed by Studio.
+
+```sh
+node tests/check-studio.cjs http://127.0.0.1:8000/
+```
+
+The test opens Chromium, checks eight widths from 320 to 1280 px and switches
+presets at the narrowest width. Set `STUDIO_BROWSER` to `webkit` or `firefox`
+to use the corresponding installed Playwright browser.

@@ -65,6 +65,30 @@ def _studio_html() -> str:
     #preview {{ max-height:34vh; }}
     aside {{ width:100%; min-width:0; padding:14px; }}
   }}
+:root {{ color-scheme: dark; }}
+select {{
+  -webkit-appearance: none;
+  appearance: none;
+  min-width: 0;
+  max-width: 100%;
+  padding-right: 30px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background-image: linear-gradient(45deg, transparent 50%, currentColor 51%),
+                    linear-gradient(135deg, currentColor 50%, transparent 51%);
+  background-position: right 15px center, right 10px center;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+}}
+@media (forced-colors: active) {{
+  select {{ appearance: auto; background-image: none; padding-right: 0; }}
+}}
+
+  main, aside, aside label {{ min-width: 0; }}
+  .option {{ overflow-wrap: anywhere; }}
+  #preview {{ min-width: 0; object-fit: contain; }}
+  :focus-visible {{ outline: 3px solid #88dbff; outline-offset: 2px; }}
 </style>
 </head>
 <body>
