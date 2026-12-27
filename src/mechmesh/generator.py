@@ -124,6 +124,13 @@ def _split_flat(
     return out_v, out_f, out_n, out_c, out_e
 
 
+def _scale_factor(scale: float) -> float:
+    limits = np.finfo(np.float32)
+    if isinstance(scale, (bool, np.bool_)) or not float(limits.tiny) <= scale <= float(limits.max):
+        raise ValueError("scale must be positive, finite and within the normal float32 range")
+    return float(scale)
+
+
 class MeshBuilder:
     """Accumulates procedural hard-surface 3D parts into a unified MeshData."""
 
@@ -586,18 +593,19 @@ class MeshBuilder:
         emissive = np.concatenate(self._emissive).astype(np.float32)
         mat_ids = np.concatenate(self._mat_ids).astype(np.uint8)
 
-        # Apply overall scale and ground-align so min Y = 0
-        if abs(scale - 1.0) > 1e-6:
-            verts = verts * np.float32(scale)
-        min_v = verts.min(axis=0)
-        max_v = verts.max(axis=0)
-        # Center X and Z, sit bottom at Y = 0
+        # Center X and Z and place the lowest point at Y = 0. Apply the factor
+        # to this same reference geometry for both the file and its reported size.
+        factor = _scale_factor(scale)
+        lo, hi = verts.min(axis=0), verts.max(axis=0)
         shift = np.array(
-            [0.5 * (min_v[0] + max_v[0]), min_v[1], 0.5 * (min_v[2] + max_v[2])],
-            dtype=np.float32,
+            [0.5 * (lo[0] + hi[0]), lo[1], 0.5 * (lo[2] + hi[2])], dtype=np.float32
         )
-        verts = verts - shift
-        dims = verts.max(axis=0) - verts.min(axis=0)
+        try:
+            with np.errstate(over="raise", invalid="raise", under="ignore"):
+                verts = (verts - shift) * np.float32(factor)
+                dims = np.ptp(verts, axis=0)
+        except FloatingPointError as exc:
+            raise ValueError("scale would overflow the float32 model coordinates or dimensions") from exc
         return MeshData(
             vertices=verts,
             faces=faces,
@@ -1147,7 +1155,7 @@ def generate_vehicle(
     get_preset(preset)  # validates preset key
     if not all(math.isfinite(x) for x in (scale, span, detail)):
         raise ValueError("scale, span and detail must be finite")
-    scale = float(np.clip(scale, 0.25, 4.0))
+    scale = _scale_factor(scale)
     span = float(np.clip(span, 0.5, 2.0))
     detail = float(np.clip(detail, 0.5, 1.5))
 

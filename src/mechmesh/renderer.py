@@ -185,7 +185,14 @@ def render_vehicle(
     v_min = v.min(axis=0)
     v_max = v.max(axis=0)
     target = 0.5 * (v_min + v_max)
-    radius = max(1.0, float(np.linalg.norm(v_max - v_min)) * 0.52)
+    radius = float(np.linalg.norm(v_max - v_min)) * 0.52
+    if not math.isfinite(radius) or radius <= 0.0:
+        raise ValueError("Preview requires a nonempty finite model")
+    if radius < 1.0:
+        # Fit miniatures to the camera without changing the file or the HUD units.
+        v /= radius
+        target /= radius
+        radius = 1.0
 
     cam_pos, right, up, forward, fov_rad = _camera_matrices(target, radius, az, el, fov_deg=35.0)
     y_shift = height * 0.015 if show_hud else 0.0
@@ -338,16 +345,16 @@ def _draw_hud(
     bar_y0 = h - bar_h - (pad // 2)
     draw.rectangle([pad, bar_y0, w - pad, bar_y0 + bar_h], fill=(9, 15, 26), outline=(30, 50, 74))
 
-    dx, dy, dz = mesh.dimensions_m
+    dx, dy, dz = (f"{v:.1f}" if 1 <= v < 10000 else f"{v:.4g}" for v in mesh.dimensions_m)
     if compact:
         stats = (
             f"SEED {mesh.seed}  |  {mesh.vertex_count:,}V / {mesh.face_count:,}T  |  "
-            f"{mesh.part_count} PARTS  |  {dx:.1f}x{dy:.1f}x{dz:.1f}m"
+            f"{mesh.part_count} PARTS  |  {dx}x{dy}x{dz}m"
         )
     else:
         stats = (
             f"SEED {mesh.seed}   |   VERTS {mesh.vertex_count:,}   |   TRIS {mesh.face_count:,}   |   "
-            f"PARTS {mesh.part_count}   |   DIM {dx:.1f} x {dy:.1f} x {dz:.1f} m"
+            f"PARTS {mesh.part_count}   |   DIM {dx} x {dy} x {dz} m"
         )
     draw.text((pad + 10, bar_y0 + 7), stats, fill=(195, 214, 232), font=font_stat)
 

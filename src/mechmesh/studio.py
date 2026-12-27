@@ -304,17 +304,16 @@ class StudioHandler(BaseHTTPRequestHandler):
 
         try:
             params = _parse_params(query)
+            mesh = generate_vehicle(
+                str(params["preset"]),
+                seed=int(params["seed"]),
+                scale=float(params["scale"]),
+                span=float(params["span"]),
+                detail=float(params["detail"]),
+            )
         except (ValueError, KeyError) as exc:
             self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
             return
-
-        mesh = generate_vehicle(
-            str(params["preset"]),
-            seed=int(params["seed"]),
-            scale=float(params["scale"]),
-            span=float(params["span"]),
-            detail=float(params["detail"]),
-        )
 
         if parsed.path == "/api/stats":
             p_info = get_preset(mesh.preset)

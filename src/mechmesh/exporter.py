@@ -52,8 +52,32 @@ def _validate(mesh: MeshData) -> None:
         raise ValueError("expected a valid material id for each triangle")
 
 
+def _rollback_files(staged: dict[Path, Path], backups: dict[Path, Path], overwrite: bool) -> list[Path]:
+    """Undo only completed publications, including a syscall interrupted on return."""
+    failed = []
+    for path, temp in reversed(staged.items()):
+        try:
+            if overwrite:
+                # A successful rename consumes its source, even when Ctrl-C
+                # arrives before Python can record that the rename succeeded.
+                if temp.exists():
+                    continue
+            elif path.is_symlink() or not path.exists() or not temp.samefile(path):
+                # Another writer may have won the no-clobber create.
+                continue
+            if path in backups:
+                os.replace(backups[path], path)
+            else:
+                path.unlink(missing_ok=True)
+        except (OSError, KeyboardInterrupt):
+            failed.append(path)
+    return failed
+
+
 def _write_files(files: dict[Path, bytes], overwrite: bool) -> None:
-    """Stage siblings and roll back installed files on a failed replacement."""
+    """Stage siblings and keep recovery copies if rollback itself fails."""
+    if not isinstance(overwrite, bool):
+        raise ValueError("overwrite must be a boolean")
     parent = next(iter(files)).parent
     parent.mkdir(parents=True, exist_ok=True)
     for path in files:
@@ -61,30 +85,44 @@ def _write_files(files: dict[Path, bytes], overwrite: bool) -> None:
             raise ValueError(f"expected a regular output file at {path}")
         if path.exists() and not overwrite:
             raise FileExistsError(f"{path} already exists, use --force to replace it")
-    with tempfile.TemporaryDirectory(prefix=".mechmesh-", dir=parent) as folder:
-        staged = {}
-        backups = {}
+
+    staged = {}
+    backups = {}
+    keep = False
+    folder = Path(tempfile.mkdtemp(prefix=".mechmesh-", dir=parent))
+    try:
         for index, (path, data) in enumerate(files.items()):
-            staged[path] = Path(folder) / str(index)
-            staged[path].write_bytes(data)
+            temp = folder / f"new-{index}"
+            if not data or temp.write_bytes(data) != len(data) or temp.stat().st_size != len(data):
+                raise OSError(f"Incomplete write for {path.name}")
+            staged[path] = temp
             if overwrite and path.exists():
-                backups[path] = Path(folder) / f"old-{index}"
-                shutil.copy2(path, backups[path])
-        installed = []
+                backup = folder / "previous" / path.name
+                backup.parent.mkdir(exist_ok=True)
+                shutil.copy2(path, backup)
+                previous = path.stat()
+                if backup.stat().st_size != previous.st_size:
+                    raise OSError(f"Incomplete backup for {path.name}")
+                temp.chmod(previous.st_mode & 0o777)
+                backups[path] = backup
+
         try:
             for path, temp in staged.items():
                 if overwrite:
                     os.replace(temp, path)
                 else:
                     os.link(temp, path)
-                installed.append(path)
-        except OSError:
-            for path in reversed(installed):
-                if path in backups:
-                    os.replace(backups[path], path)
-                else:
-                    path.unlink()
+        except BaseException as exc:
+            keep = True
+            failed = _rollback_files(staged, backups, overwrite)
+            if failed:
+                names = ", ".join(path.name for path in failed)
+                raise OSError(f"Could not restore {names}. Check recovery files in {folder}") from exc
+            keep = False
             raise
+    finally:
+        if not keep:
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 def mesh_to_glb_bytes(mesh: MeshData, *, split_materials: bool = False) -> bytes:

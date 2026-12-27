@@ -22,9 +22,9 @@ from .studio import run_studio
 def _add_gen_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--preset", default="starship-heavy", help="Aerospace vehicle preset key")
     parser.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed")
-    parser.add_argument("--scale", type=float, default=1.0, help="Overall length/size multiplier")
-    parser.add_argument("--span", type=float, default=1.0, help="Wing/fin/solar/track span multiplier")
-    parser.add_argument("--detail", type=float, default=1.0, help="Geometry tessellation level (0.5..1.5)")
+    parser.add_argument("--scale", type=float, default=1.0, help="Positive multiplier for all three model dimensions")
+    parser.add_argument("--span", type=float, default=1.0, help="Wing/fin/solar/track span multiplier (clamped to 0.5..2.0)")
+    parser.add_argument("--detail", type=float, default=1.0, help="Geometry tessellation level (clamped to 0.5..1.5)")
 
 
 def build_parser() -> argparse.ArgumentParser:

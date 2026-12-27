@@ -75,9 +75,13 @@ same query as `/api/export.zip`.
   The default Python behavior still allows replacement.
 - Use simple filenames without spaces or `#` for OBJ and MTL interoperability.
   Export validates indices, normals, colors and finite geometry before writing.
-  Staging and rollback cover ordinary write errors. Two separate files cannot
-  be replaced atomically as a pair across a power loss. No-clobber creation
-  requires a filesystem that supports hard links.
+  Both files are staged before replacement. On a write error or Ctrl-C
+  during publication, the exporter attempts to restore both previous files
+  and removes newly created outputs. If restoration also fails, the error
+  names a `.mechmesh-*` folder. Check its `previous/` subdirectory for the
+  remaining originals before retrying. Use one writer per destination.
+  Two separate files cannot be replaced atomically as a pair across a forced
+  process exit or power loss. No-clobber creation requires hard links.
 - Coordinates are in meters with Y up. Select those settings when importing
   unitless OBJ. The default GLB uses a shared PBR material and baked vertex colors.
   OBJ has named materials, and support for vertex colors varies by reader.
@@ -88,6 +92,29 @@ Run `python -m pip install -e '.[dev]'` followed by
 `python -m pytest -W error tests/test_interop.py` to check orientation,
 float32 round trips, rollback and Studio downloads. Node.js enables the
 optional syntax check for Studio's embedded script.
+
+## Matching model size to the scene
+
+`--scale` multiplies the X, Y and Z dimensions in meters. Earlier versions
+silently limited this factor to 0.25–4, so a requested tenth-scale model
+came out 2.5 times too large. These exports now both measure approximately
+0.477655 × 0.436636 × 0.586926 m, with the lowest vertex at Y = 0.
+
+```sh
+mechmesh export --preset mars-rover --seed 42 --detail 0.5 --scale 0.1 -o small.glb
+mechmesh export --preset mars-rover --seed 42 --detail 0.5 --scale 0.1 -o small.obj
+```
+
+Use a positive, finite factor in the normal float32 range. Coordinates and
+dimensions must fit in float32. An invalid factor or overflow exits with
+code 2 and leaves the output intact, even with `--force`. The preview camera
+fits miniature models to the frame while keeping the original meter values
+in the readout. The separate shape controls still clamp `--span` to 0.5–2
+and `--detail` to 0.5–1.5.
+
+Run `python -m pytest -W error tests/test_scale_and_recovery.py` to read
+back both formats and test write failures and interruptions in a temporary
+directory.
 
 ## Editable GLB materials
 
