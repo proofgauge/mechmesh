@@ -124,6 +124,13 @@ def _split_flat(
     return out_v, out_f, out_n, out_c, out_e
 
 
+def _scale_factor(scale: float) -> float:
+    limits = np.finfo(np.float32)
+    if isinstance(scale, (bool, np.bool_)) or not float(limits.tiny) <= scale <= float(limits.max):
+        raise ValueError("scale must be positive, finite and within the normal float32 range")
+    return float(scale)
+
+
 class MeshBuilder:
     """Accumulates procedural hard-surface 3D parts into a unified MeshData."""
 
@@ -373,7 +380,7 @@ class MeshBuilder:
             mat_id,
             smooth=smooth,
             emissive=em,
-            orient_center=ref_center if full else None,
+            orient_center=ref_center,
         )
 
         if full and cap_bottom and profile_ry[0][0] > 1e-5:
@@ -419,8 +426,10 @@ class MeshBuilder:
                 b = ni * minor_segs + j
                 c = ni * minor_segs + nj
                 d = i * minor_segs + nj
-                faces.append([a, b, c])
-                faces.append([a, c, d])
+                # The outward orientation follows the minor tangent crossed
+                # with the major tangent, including on the inside of the ring.
+                faces.append([a, c, b])
+                faces.append([a, d, c])
         rm = _rot_matrix(*rot)
         c_arr = np.asarray(center, dtype=np.float64)
         verts_w = verts @ rm.T + c_arr
@@ -446,20 +455,26 @@ class MeshBuilder:
         lon_segs = max(8, int(lon_segs))
         t_min = 0.0 if hemisphere else -0.5 * math.pi
         lats = np.linspace(t_min, 0.5 * math.pi, lat_segs + 1)
-        profile = [(max(1e-4, radius * math.cos(a)), radius * math.sin(a)) for a in lats]
-        # Build with optional ellipsoid scale
+        # A shared pole and a fan of triangles close each end. The
+        # hemisphere keeps its intentional equatorial opening.
         angles = np.linspace(0.0, 2.0 * math.pi, lon_segs, endpoint=False)
         ca, sa = np.cos(angles), np.sin(angles)
+        bands = lats[:-1] if hemisphere else lats[1:-1]
         rings = [
-            np.stack([r * ca * scale_xyz[0], np.full(lon_segs, y * scale_xyz[1]), r * sa * scale_xyz[2]], axis=1)
-            for r, y in profile
+            np.stack([math.cos(a) * ca, np.full(lon_segs, math.sin(a)), math.cos(a) * sa], axis=1)
+            for a in bands
         ]
-        verts = np.vstack(rings)
+        top = len(rings) * lon_segs
+        poles = [[0, 1, 0]] if hemisphere else [[0, 1, 0], [0, -1, 0]]
+        verts = np.vstack([*rings, poles]) * radius * np.asarray(scale_xyz)
         faces = []
-        for k in range(len(profile) - 1):
-            b0, b1 = k * lon_segs, (k + 1) * lon_segs
-            for i in range(lon_segs):
-                ni = (i + 1) % lon_segs
+        for i in range(lon_segs):
+            ni = (i + 1) % lon_segs
+            faces.append([top - lon_segs + i, top - lon_segs + ni, top])
+            if not hemisphere:
+                faces.append([i, top + 1, ni])
+            for k in range(len(rings) - 1):
+                b0, b1 = k * lon_segs, (k + 1) * lon_segs
                 faces.append([b0 + i, b0 + ni, b1 + ni])
                 faces.append([b0 + i, b1 + ni, b1 + i])
         c_arr = np.asarray(center, dtype=np.float64)
@@ -578,18 +593,19 @@ class MeshBuilder:
         emissive = np.concatenate(self._emissive).astype(np.float32)
         mat_ids = np.concatenate(self._mat_ids).astype(np.uint8)
 
-        # Apply overall scale and ground-align so min Y = 0
-        if abs(scale - 1.0) > 1e-6:
-            verts = verts * np.float32(scale)
-        min_v = verts.min(axis=0)
-        max_v = verts.max(axis=0)
-        # Center X and Z, sit bottom at Y = 0
+        # Center X and Z and place the lowest point at Y = 0. Apply the factor
+        # to this same reference geometry for both the file and its reported size.
+        factor = _scale_factor(scale)
+        lo, hi = verts.min(axis=0), verts.max(axis=0)
         shift = np.array(
-            [0.5 * (min_v[0] + max_v[0]), min_v[1], 0.5 * (min_v[2] + max_v[2])],
-            dtype=np.float32,
+            [0.5 * (lo[0] + hi[0]), lo[1], 0.5 * (lo[2] + hi[2])], dtype=np.float32
         )
-        verts = verts - shift
-        dims = verts.max(axis=0) - verts.min(axis=0)
+        try:
+            with np.errstate(over="raise", invalid="raise", under="ignore"):
+                verts = (verts - shift) * np.float32(factor)
+                dims = np.ptp(verts, axis=0)
+        except FloatingPointError as exc:
+            raise ValueError("scale would overflow the float32 model coordinates or dimensions") from exc
         return MeshData(
             vertices=verts,
             faces=faces,
@@ -1137,7 +1153,9 @@ def generate_vehicle(
 ) -> MeshData:
     """Generate a deterministic hard-surface 3D aerospace vehicle mesh."""
     get_preset(preset)  # validates preset key
-    scale = float(np.clip(scale, 0.25, 4.0))
+    if not all(math.isfinite(x) for x in (scale, span, detail)):
+        raise ValueError("scale, span and detail must be finite")
+    scale = _scale_factor(scale)
     span = float(np.clip(span, 0.5, 2.0))
     detail = float(np.clip(detail, 0.5, 1.5))
 

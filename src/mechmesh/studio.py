@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import io
 import json
+import math
+from contextlib import suppress
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from .exporter import mesh_to_glb_bytes, mesh_to_obj_mtl
+from .exporter import mesh_to_glb_bytes, mesh_to_obj_mtl, mesh_to_obj_zip
 from .generator import generate_vehicle
 from .presets import PRESET_LIST, get_preset
 from .renderer import render_vehicle
@@ -18,7 +20,7 @@ def _studio_html() -> str:
     options = "\n".join(
         f'<option value="{p.key}">{p.title} — {p.vehicle_class}</option>' for p in PRESET_LIST
     )
-    return f"""<!doctype html>
+    return rf"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
@@ -52,9 +54,41 @@ def _studio_html() -> str:
   .stats {{ font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted);
     background:#08101e; border:1px solid var(--border); border-radius:6px; padding:10px; line-height:1.6;
     white-space: pre-line; }}
-  main {{ flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:24px; }}
+  main {{ min-width:0; flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:24px; }}
   #preview {{ max-width:100%; max-height:86vh; border:1px solid var(--border); border-radius:8px;
     box-shadow: 0 16px 48px rgba(0,0,0,0.6); }}
+  .option {{flex-direction:row; align-items:center;}}
+  a.dl:not([href]) {{ opacity:.55; cursor:default; }}
+  @media (max-width:710px) {{
+    body {{ flex-direction:column; }}
+    main {{ order:-1; padding:10px; }}
+    #preview {{ max-height:34vh; }}
+    aside {{ width:100%; min-width:0; padding:14px; }}
+  }}
+:root {{ color-scheme: dark; }}
+select {{
+  -webkit-appearance: none;
+  appearance: none;
+  min-width: 0;
+  max-width: 100%;
+  padding-right: 30px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background-image: linear-gradient(45deg, transparent 50%, currentColor 51%),
+                    linear-gradient(135deg, currentColor 50%, transparent 51%);
+  background-position: right 15px center, right 10px center;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+}}
+@media (forced-colors: active) {{
+  select {{ appearance: auto; background-image: none; padding-right: 0; }}
+}}
+
+  main, aside, aside label {{ min-width: 0; }}
+  .option {{ overflow-wrap: anywhere; }}
+  #preview {{ min-width: 0; object-fit: contain; }}
+  :focus-visible {{ outline: 3px solid #88dbff; outline-offset: 2px; }}
 </style>
 </head>
 <body>
@@ -67,7 +101,7 @@ def _studio_html() -> str:
     <select id="preset">{options}</select>
   </label>
   <label><span class="row"><span>Seed</span><span id="v_seed">42</span></span>
-    <input id="seed" type="number" value="42" min="0" max="999999" />
+    <input id="seed" type="number" required value="42" min="0" max="999999" />
   </label>
   <label><span class="row"><span>Scale / Length</span><span id="v_scale">1.00</span></span>
     <input id="scale" type="range" min="0.5" max="2.0" step="0.05" value="1.0" />
@@ -84,14 +118,15 @@ def _studio_html() -> str:
   <label><span class="row"><span>Turntable Azimuth</span><span id="v_az">38°</span></span>
     <input id="az" type="range" min="0" max="355" step="5" value="38" />
   </label>
+  <label class="option"><input id="split" type="checkbox">Editable GLB materials and emission</label>
   <div class="btns">
     <button id="spinBtn" type="button">Auto-Spin: OFF</button>
     <button id="randBtn" type="button">Random Seed</button>
     <a id="dlGlb" class="dl primary" href="#">Download .GLB (glTF 2.0)</a>
-    <a id="dlObj" class="dl" href="#">Download .OBJ</a>
+    <a id="dlObj" class="dl" href="#">OBJ + MTL (.zip)</a>
     <a id="dlPng" class="dl" href="#">Download .PNG</a>
   </div>
-  <div class="stats" id="stats">Loading telemetry...</div>
+  <div role="status" class="stats" id="stats">Loading telemetry...</div>
 </aside>
 <main>
   <img id="preview" alt="3D Spacecraft Preview" />
@@ -109,6 +144,50 @@ function queryStr() {{
   return p.toString();
 }}
 
+let queuedPreview = null;
+let drawing = false;
+let statsKey = "";
+const stats = document.getElementById("stats");
+
+function renderNext() {{
+  if (drawing || !queuedPreview) return;
+  drawing = true;
+  const q = queuedPreview;
+  queuedPreview = null;
+  const frame = new Image();
+  frame.onload = frame.onerror = () => {{
+    drawing = false;
+    frame.onload = frame.onerror = null;
+    if (modelKey(q) === modelKey(queryStr()) && el.seed.validity.valid) {{
+      const preview = document.getElementById("preview");
+      if (frame.naturalWidth) {{
+        frame.id = "preview";
+        frame.alt = preview.alt;
+        preview.replaceWith(frame);
+      }} else if (!queuedPreview) {{
+        preview.removeAttribute("src");
+        stats.textContent = "Preview failed. Adjust the controls to retry.";
+        statsKey = "";
+      }}
+    }}
+    renderNext();
+  }};
+  frame.src = "/api/render.png?" + q;
+}}
+
+function modelKey(q) {{
+  const settings = new URLSearchParams(q);
+  settings.delete("pitch");
+  settings.delete("azimuth");
+  return settings.toString();
+}}
+
+function setGlbLink() {{
+  if (!el.seed.validity.valid) return;
+  const split = document.getElementById("split").checked;
+  document.getElementById("dlGlb").href = "/api/export.glb?" + queryStr() + (split ? "&materials=split" : "");
+}}
+
 function refresh() {{
   document.getElementById("v_seed").textContent = el.seed.value;
   document.getElementById("v_scale").textContent = Number(el.scale.value).toFixed(2);
@@ -116,20 +195,42 @@ function refresh() {{
   document.getElementById("v_detail").textContent = Number(el.detail.value).toFixed(2);
   document.getElementById("v_pitch").textContent = el.pitch.value + "°";
   document.getElementById("v_az").textContent = el.az.value + "°";
+  if (!el.seed.validity.valid) {{
+    document.querySelectorAll("a.dl").forEach(a => a.removeAttribute("href"));
+    document.getElementById("preview").removeAttribute("src");
+    stats.textContent = "Enter an integer seed from 0 to 999999.";
+    queuedPreview = null;
+    statsKey = "";
+    return;
+  }}
   const q = queryStr();
-  document.getElementById("preview").src = "/api/render.png?" + q;
-  document.getElementById("dlGlb").href = "/api/export.glb?" + q;
-  document.getElementById("dlObj").href = "/api/export.obj?" + q;
+  queuedPreview = q;
+  renderNext();
+  setGlbLink();
+  document.getElementById("dlObj").href = "/api/export.zip?" + q;
   document.getElementById("dlPng").href = "/api/render.png?" + q;
-  fetch("/api/stats?" + q).then(r => r.json()).then(d => {{
+  document.getElementById("dlPng").download = el.preset.value + "-" + el.seed.value + ".png";
+  const key = modelKey(q);
+  if (key === statsKey) return;
+  statsKey = key;
+  stats.textContent = "Updating model…";
+  fetch("/api/stats?" + key).then(r => r.json()).then(d => {{
+    if (key !== statsKey) return;
+    if (d.error) throw new Error(d.error);
     const dimStr = d.dimensions_m.map(x => x.toFixed(1)).join(" x ");
-    document.getElementById("stats").textContent =
+    stats.textContent =
       "CLASS: " + d.vehicle_class + "\n" +
       "VERTS: " + d.vertices.toLocaleString() + " | TRIS: " + d.faces.toLocaleString() + "\n" +
       "PARTS: " + d.parts + " | DIM: " + dimStr + " m";
+  }}).catch(() => {{
+    if (statsKey === key) {{
+      stats.textContent = "Could not load model statistics.";
+      statsKey = "";
+    }}
   }});
 }}
 
+document.getElementById("split").addEventListener("change", setGlbLink);
 ids.forEach(k => el[k].addEventListener("input", refresh));
 document.getElementById("randBtn").addEventListener("click", () => {{
   el.seed.value = Math.floor(Math.random() * 99999);
@@ -155,7 +256,11 @@ refresh();
 def _parse_params(query: dict[str, list[str]]) -> dict[str, object]:
     preset = query.get("preset", ["starship-heavy"])[0]
     p_info = get_preset(preset)
-    return {
+    materials = query.get("materials", ["shared"])[0]
+    if materials not in ("shared", "split"):
+        raise ValueError("materials must be shared or split")
+    params = {
+        "split_materials": materials == "split",
         "preset": preset,
         "seed": int(query.get("seed", ["42"])[0]),
         "scale": float(query.get("scale", ["1.0"])[0]),
@@ -164,6 +269,9 @@ def _parse_params(query: dict[str, list[str]]) -> dict[str, object]:
         "azimuth": float(query.get("azimuth", [str(p_info.default_azimuth)])[0]),
         "pitch": float(query.get("pitch", [str(p_info.default_pitch)])[0]),
     }
+    if any(isinstance(v, float) and not math.isfinite(v) for v in params.values()):
+        raise ValueError("settings must be finite")
+    return params
 
 
 class StudioHandler(BaseHTTPRequestHandler):
@@ -171,13 +279,15 @@ class StudioHandler(BaseHTTPRequestHandler):
         return
 
     def _send(self, status: int, content_type: str, body: bytes, filename: str | None = None) -> None:
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        if filename:
-            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
-        self.end_headers()
-        self.wfile.write(body)
+        # Switching presets or closing a tab can cancel an in-flight preview.
+        with suppress(BrokenPipeError, ConnectionResetError):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            if filename:
+                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.end_headers()
+            self.wfile.write(body)
 
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
@@ -187,19 +297,23 @@ class StudioHandler(BaseHTTPRequestHandler):
             self._send(HTTPStatus.OK, "text/html; charset=utf-8", _studio_html().encode("utf-8"))
             return
 
+        if parsed.path not in ("/api/stats", "/api/render.png", "/api/export.glb",
+                               "/api/export.zip", "/api/export.obj", "/api/export.mtl"):
+            self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"not found"}')
+            return
+
         try:
             params = _parse_params(query)
+            mesh = generate_vehicle(
+                str(params["preset"]),
+                seed=int(params["seed"]),
+                scale=float(params["scale"]),
+                span=float(params["span"]),
+                detail=float(params["detail"]),
+            )
         except (ValueError, KeyError) as exc:
             self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
             return
-
-        mesh = generate_vehicle(
-            str(params["preset"]),
-            seed=int(params["seed"]),
-            scale=float(params["scale"]),
-            span=float(params["span"]),
-            detail=float(params["detail"]),
-        )
 
         if parsed.path == "/api/stats":
             p_info = get_preset(mesh.preset)
@@ -230,16 +344,24 @@ class StudioHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/export.glb":
-            data = mesh_to_glb_bytes(mesh)
-            self._send(HTTPStatus.OK, "model/gltf-binary", data, filename=f"{mesh.preset}-{mesh.seed}.glb")
+            split = bool(params["split_materials"])
+            data = mesh_to_glb_bytes(mesh, split_materials=split)
+            suffix = "-materials" if split else ""
+            self._send(HTTPStatus.OK, "model/gltf-binary", data,
+                       filename=f"{mesh.preset}-{mesh.seed}{suffix}.glb")
             return
 
-        if parsed.path == "/api/export.obj":
-            obj_txt, _ = mesh_to_obj_mtl(mesh, mtl_filename=f"{mesh.preset}-{mesh.seed}.mtl")
-            self._send(HTTPStatus.OK, "text/plain; charset=utf-8", obj_txt.encode("utf-8"), filename=f"{mesh.preset}-{mesh.seed}.obj")
+        stem = f"{mesh.preset}-{mesh.seed}"
+        if parsed.path == "/api/export.zip":
+            self._send(HTTPStatus.OK, "application/zip", mesh_to_obj_zip(mesh), filename=f"{stem}.zip")
             return
 
-        self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"not found"}')
+        if parsed.path in ("/api/export.obj", "/api/export.mtl"):
+            model, library = mesh_to_obj_mtl(mesh, mtl_filename=f"{stem}.mtl")
+            ext = parsed.path.rsplit(".", 1)[1]
+            payload = model if ext == "obj" else library
+            self._send(HTTPStatus.OK, "text/plain; charset=utf-8", payload.encode(), filename=f"{stem}.{ext}")
+            return
 
 
 def create_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServer:
